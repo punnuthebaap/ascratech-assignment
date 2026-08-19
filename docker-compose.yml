@@ -1,0 +1,76 @@
+# Local development stack: PostgreSQL plus the API.
+#
+#   docker compose up --build
+#
+# Migrations run automatically at API startup, so there is no separate step.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: contacts
+      POSTGRES_PASSWORD: contacts_dev_password
+      POSTGRES_DB: contacts
+      # Speeds up initdb locally. NEVER use trust auth outside a dev machine.
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    ports:
+      # Exposed so integration tests can run against it from the host.
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready, not a TCP check: the container accepts connections on 5432
+      # well before the database is ready to serve queries, so a TCP probe would
+      # let the API start too early and fail its first connection.
+      test: ["CMD-SHELL", "pg_isready -U contacts -d contacts"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    command:
+      # max_connections is raised above the default 100 to leave headroom for
+      # several API instances plus psql sessions during development.
+      - "postgres"
+      - "-c"
+      - "max_connections=200"
+      # Log slow queries so an accidental sequential scan is visible in
+      # development rather than discovered in production.
+      - "-c"
+      - "log_min_duration_statement=200"
+
+  api:
+    build:
+      context: .
+      args:
+        VERSION: local
+    depends_on:
+      postgres:
+        # service_healthy, not service_started: without it the API races the
+        # database and exits on a failed initial connection.
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://contacts:contacts_dev_password@postgres:5432/contacts?sslmode=disable
+      HTTP_PORT: "8080"
+      ADMIN_PORT: "9090"
+      LOG_LEVEL: debug
+      LOG_FORMAT: text
+      ENV: development
+      DB_MAX_OPEN_CONNECTIONS: "20"
+      ENRICHMENT_WORKERS: "4"
+      # A high simulated failure rate so retry, backoff and permanent-failure
+      # handling are all exercised during ordinary local use.
+      ENRICHMENT_SIMULATED_FAILURE_RATE: "0.3"
+      RATE_LIMIT_RPS: "50"
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:9090/readyz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

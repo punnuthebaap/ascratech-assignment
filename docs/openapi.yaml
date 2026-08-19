@@ -1,0 +1,680 @@
+openapi: 3.1.0
+
+info:
+  title: Contacts API
+  version: 1.0.0
+  description: |
+    A multi-tenant contacts API with asynchronous enrichment.
+
+    ## Tenancy
+
+    Every business endpoint requires the `X-Tenant-ID` header. A request is
+    scoped entirely to that tenant: it can never read, modify or even detect the
+    existence of another tenant's data.
+
+    A `tenant_id` field in a request body is **rejected**, not ignored — the
+    decoder refuses unknown fields, so an attempt to override tenancy through
+    the body returns `422 VALIDATION_FAILED` rather than silently succeeding.
+
+    > **Security note.** In this build the `X-Tenant-ID` header is trusted
+    > directly. That is correct only behind a gateway that authenticates the
+    > caller and sets the header itself. See the README section
+    > "Authentication" before deploying.
+
+    ## Errors
+
+    Every error, on every endpoint, uses one envelope:
+
+    ```json
+    {
+      "error": {
+        "code": "CONTACT_ALREADY_EXISTS",
+        "message": "A contact with this email already exists",
+        "fields": [{"field": "email", "message": "must be a valid email address"}]
+      },
+      "request_id": "01937f2e-8c4a-7d3e-9f21-4b8e6c0a1d5f"
+    }
+    ```
+
+    `code` is the stable contract to branch on. `message` is for humans and may
+    be reworded without notice. `fields` is present only for validation
+    failures. `request_id` correlates the failure with the server-side log.
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: Contacts
+  - name: Health
+
+paths:
+  /contacts:
+    post:
+      tags: [Contacts]
+      summary: Create a contact
+      description: |
+        Creates a contact for the requesting tenant.
+
+        **Uniqueness.** An email address is unique **per tenant**, not globally.
+        Two different tenants may each hold a contact with the same email; a
+        second contact with the same email within one tenant returns `409`.
+
+        **Concurrency.** Uniqueness is enforced by a database constraint via
+        `INSERT ... ON CONFLICT DO NOTHING`, so simultaneous identical requests
+        cannot both succeed. Exactly one wins and the rest receive `409`.
+
+        **Idempotency.** Supply an `Idempotency-Key` header to make retries
+        safe. A retry with the same key and the same body replays the original
+        response (including its `201`), rather than returning `409` for what was
+        the client's own successful request.
+      operationId: createContact
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIDHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateContactRequest'
+            examples:
+              full:
+                summary: All fields
+                value:
+                  first_name: John
+                  last_name: Smith
+                  email: john@example.com
+                  company: Acme
+              minimal:
+                summary: Without the optional company
+                value:
+                  first_name: Jane
+                  last_name: Doe
+                  email: jane@example.com
+      responses:
+        '201':
+          description: Contact created
+          headers:
+            Idempotent-Replay:
+              schema: {type: string, enum: ['true']}
+              description: |
+                Present and `true` when this response is a replay of an earlier
+                request with the same `Idempotency-Key`, rather than a fresh
+                creation.
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Contact'
+        '400':
+          description: |
+            Malformed request. Codes: `INVALID_JSON`, `MISSING_TENANT`,
+            `INVALID_TENANT`, `INVALID_IDEMPOTENCY_KEY`.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                missingTenant:
+                  value:
+                    error: {code: MISSING_TENANT, message: The X-Tenant-ID header is required}
+                    request_id: 01937f2e-8c4a-7d3e-9f21-4b8e6c0a1d5f
+        '409':
+          description: |
+            A contact with this email already exists for this tenant
+            (`CONTACT_ALREADY_EXISTS`), or a request with the same
+            `Idempotency-Key` is still in flight
+            (`IDEMPOTENCY_KEY_IN_PROGRESS`).
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Present for `IDEMPOTENCY_KEY_IN_PROGRESS`.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413':
+          description: Request body exceeds the configured maximum (`PAYLOAD_TOO_LARGE`).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '415':
+          description: '`Content-Type` is not `application/json` (`UNSUPPORTED_MEDIA_TYPE`).'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '422':
+          description: |
+            The JSON parsed but its content is invalid (`VALIDATION_FAILED`), or
+            an `Idempotency-Key` was reused with a different body
+            (`IDEMPOTENCY_KEY_REUSED`).
+
+            Note the distinction from `400`: `400` means fix your serialiser,
+            `422` means fix your data.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation:
+                  value:
+                    error:
+                      code: VALIDATION_FAILED
+                      message: One or more fields are invalid
+                      fields:
+                        - {field: first_name, message: must not be empty}
+                        - {field: email, message: must be a valid email address}
+                    request_id: 01937f2e-8c4a-7d3e-9f21-4b8e6c0a1d5f
+                tenantInBody:
+                  summary: A tenant_id in the body is rejected, not ignored
+                  value:
+                    error:
+                      code: VALIDATION_FAILED
+                      message: One or more fields are invalid
+                      fields:
+                        - {field: tenant_id, message: unknown field}
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/Timeout'
+
+    get:
+      tags: [Contacts]
+      summary: List contacts
+      description: |
+        Returns one page of the requesting tenant's contacts, newest first.
+
+        ## Pagination
+
+        Cursor-based (keyset), not offset-based. Two consequences matter:
+
+        * **Stable.** Rows created or deleted while you page do not shift your
+          position, so you will not skip rows or see duplicates.
+        * **Flat cost.** Page 10 000 costs the same as page 1.
+
+        To page, follow `pagination.next_cursor` until `pagination.has_more` is
+        `false`. The cursor is **opaque** — do not parse or construct it.
+
+        A cursor is bound to the filters that produced it. Reusing a cursor with
+        different `status` or `q` values returns `400 INVALID_CURSOR` rather
+        than silently incoherent results.
+      operationId: listContacts
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/RequestIDHeader'
+        - name: limit
+          in: query
+          description: |
+            Page size. Values above the maximum are **clamped**, not rejected;
+            `pagination.limit` reports the size actually applied.
+          schema: {type: integer, minimum: 1, maximum: 100, default: 25}
+        - name: cursor
+          in: query
+          description: Opaque cursor from a previous response's `next_cursor`.
+          schema: {type: string}
+        - name: status
+          in: query
+          description: Filter by lifecycle status.
+          schema: {type: string, enum: [active, archived]}
+        - name: q
+          in: query
+          description: |
+            Case-insensitive substring search across first name, last name,
+            email and company. Minimum 2 characters — shorter terms match most
+            of a dataset, cannot use the trigram index, and are rejected.
+          schema: {type: string, minLength: 2, maxLength: 100}
+      responses:
+        '200':
+          description: A page of contacts
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactPage'
+              examples:
+                page:
+                  value:
+                    data:
+                      - id: 01937f2e-1234-7890-abcd-ef0123456789
+                        first_name: John
+                        last_name: Smith
+                        email: john@example.com
+                        company: Acme
+                        status: active
+                        enriched_at: null
+                        created_at: '2026-08-19T10:30:45.123Z'
+                        updated_at: '2026-08-19T10:30:45.123Z'
+                    pagination:
+                      limit: 25
+                      has_more: true
+                      next_cursor: eyJ0IjoiMjAyNi0wOC0xOVQxMDozMDo0NS4xMjNaIn0
+                empty:
+                  summary: No results — an empty array, never null
+                  value:
+                    data: []
+                    pagination: {limit: 25, has_more: false}
+        '400':
+          description: |
+            Invalid parameters. Codes: `INVALID_QUERY_PARAM`, `INVALID_CURSOR`,
+            `MISSING_TENANT`, `INVALID_TENANT`.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/Timeout'
+
+  /contacts/{id}:
+    get:
+      tags: [Contacts]
+      summary: Get a contact
+      description: |
+        Returns one contact. Use this to observe the outcome of an enrichment
+        request: once complete, `enriched_at` and `enrichment` are populated.
+      operationId: getContact
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/ContactID'
+      responses:
+        '200':
+          description: The contact
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Contact'}
+        '400':
+          description: The path id is not a valid UUID (`INVALID_ID`).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404':
+          $ref: '#/components/responses/ContactNotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /contacts/{id}/enrich:
+    post:
+      tags: [Contacts]
+      summary: Request enrichment for a contact
+      description: |
+        Schedules background enrichment and returns immediately with `202`.
+
+        **The work has not been performed when this returns.** `202` means the
+        job is durably queued. Poll `GET /contacts/{id}` and watch for
+        `enriched_at` to become non-null.
+
+        **Why asynchronous.** Enrichment calls a third party. Performing it
+        synchronously would tie this response to that provider's latency and
+        fail the request whenever the provider is down. Queued, a provider
+        outage delays enrichment and nothing else.
+
+        **Duplicate requests are safe.** At most one job may be in flight per
+        contact, enforced by a partial unique index. A repeated request returns
+        the existing job with `deduplicated: true` — no error, no second job,
+        no double-charging the provider.
+
+        **Retries.** A failed job is retried with exponential backoff and
+        jitter, up to the configured attempt limit. Failures that cannot
+        succeed (an unusable email, for example) are retired immediately rather
+        than consuming the whole budget.
+      operationId: enrichContact
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/ContactID'
+      responses:
+        '202':
+          description: |
+            Enrichment accepted. Also returned when an identical request was
+            already in flight, in which case `deduplicated` is `true`.
+          headers:
+            Location:
+              schema: {type: string}
+              description: The contact to poll for the result.
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EnrichmentJob'}
+              examples:
+                accepted:
+                  value:
+                    job_id: 01937f2e-aaaa-7000-8000-000000000001
+                    contact_id: 01937f2e-1234-7890-abcd-ef0123456789
+                    status: queued
+                    attempts: 0
+                    created_at: '2026-08-19T10:31:00Z'
+                    deduplicated: false
+                deduplicated:
+                  summary: A retry collapsed onto the pending job
+                  value:
+                    job_id: 01937f2e-aaaa-7000-8000-000000000001
+                    contact_id: 01937f2e-1234-7890-abcd-ef0123456789
+                    status: queued
+                    attempts: 0
+                    created_at: '2026-08-19T10:31:00Z'
+                    deduplicated: true
+        '400':
+          description: The path id is not a valid UUID (`INVALID_ID`).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404':
+          $ref: '#/components/responses/ContactNotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      description: |
+        Reports whether the process is running. Checks **no** dependencies by
+        design — a liveness probe that pings the database turns a database blip
+        into a fleet-wide restart storm.
+
+        Requires no tenant header.
+      operationId: healthz
+      responses:
+        '200':
+          description: The process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, example: ok}
+                  version: {type: string, example: 1.0.0}
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: |
+        Reports whether this instance can serve traffic, including a database
+        check. A failure removes the instance from the load balancer without
+        restarting it; it rejoins automatically when the check passes.
+
+        Requires no tenant header.
+      operationId: readyz
+      responses:
+        '200':
+          description: Ready to serve
+        '503':
+          description: The database is unreachable; do not route traffic here.
+
+components:
+  parameters:
+    TenantHeader:
+      name: X-Tenant-ID
+      in: header
+      required: true
+      description: |
+        The tenant this request acts on. Must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`.
+
+        This is the **only** source of tenant identity. A `tenant_id` in the
+        request body is rejected.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+        maxLength: 64
+      example: tenant-123
+
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional. A unique token (a UUID works well) that makes retrying this
+        request safe. Same key + same body replays the original response; same
+        key + different body returns `422`.
+
+        Keys are scoped per tenant and per endpoint, and expire after the
+        configured TTL (24h by default).
+      schema: {type: string, minLength: 8, maxLength: 255}
+
+    RequestIDHeader:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: |
+        Optional correlation id. If supplied it is preserved and echoed back;
+        otherwise one is generated. Included in every log record for this
+        request.
+      schema: {type: string, maxLength: 128}
+
+    ContactID:
+      name: id
+      in: path
+      required: true
+      description: The contact's UUID.
+      schema: {type: string, format: uuid}
+
+  headers:
+    XRequestID:
+      schema: {type: string}
+      description: Correlation id for this request. Quote it in bug reports.
+
+  responses:
+    ContactNotFound:
+      description: |
+        No such contact.
+
+        Returned identically whether the contact does not exist **or** belongs
+        to another tenant. The two are deliberately indistinguishable — a `403`
+        for the second would confirm the id is real and turn this endpoint into
+        a cross-tenant enumeration oracle.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            error: {code: CONTACT_NOT_FOUND, message: Contact not found}
+            request_id: 01937f2e-8c4a-7d3e-9f21-4b8e6c0a1d5f
+
+    RateLimited:
+      description: Per-tenant rate limit exceeded (`RATE_LIMITED`).
+      headers:
+        Retry-After:
+          schema: {type: integer}
+          description: Seconds to wait before retrying. Honour this — retrying immediately makes the problem worse.
+        X-RateLimit-Limit:
+          schema: {type: number}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+    InternalError:
+      description: |
+        An unexpected error (`INTERNAL_ERROR`). The response never contains SQL,
+        stack traces or infrastructure detail; use `request_id` to find the
+        server-side log record.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+    Unavailable:
+      description: |
+        A dependency is temporarily unavailable (`SERVICE_UNAVAILABLE`).
+
+        This is `503` rather than `500` deliberately: the condition is
+        transient and retrying with backoff is the correct client behaviour.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+    Timeout:
+      description: The request exceeded its time budget (`REQUEST_TIMEOUT`).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+  schemas:
+    CreateContactRequest:
+      type: object
+      required: [first_name, last_name, email]
+      additionalProperties: false
+      description: |
+        Unknown fields are **rejected** with `422`, not ignored. This catches
+        typos such as `frist_name` that would otherwise silently create a
+        contact with an empty first name.
+      properties:
+        first_name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Trimmed; internal whitespace runs are collapsed. Whitespace-only is rejected.
+          example: John
+        last_name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: Smith
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: |
+            Normalised to lowercase and trimmed before storage, so casing cannot
+            be used to create duplicate contacts. A bare hostname such as
+            `john@localhost` is rejected.
+          example: john@example.com
+        company:
+          type: [string, 'null']
+          maxLength: 200
+          description: Optional. An empty or whitespace-only value is stored as null.
+          example: Acme
+
+    Contact:
+      type: object
+      description: |
+        Note that `tenant_id` is **not** returned. The client supplied it, so
+        echoing it adds nothing and keeps the identifier out of client logs.
+      required: [id, first_name, last_name, email, status, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid, description: 'UUIDv7 — time-ordered and unguessable.'}
+        first_name: {type: string}
+        last_name: {type: string}
+        email: {type: string, format: email}
+        company: {type: [string, 'null']}
+        status:
+          type: string
+          enum: [active, archived]
+          description: |
+            Lifecycle state. This is **not** enrichment state — enrichment
+            progress is tracked separately, so that "is this contact archived?"
+            stays answerable while an enrichment is in flight.
+        enriched_at:
+          type: [string, 'null']
+          format: date-time
+          description: When enrichment last completed; null if never enriched.
+        enrichment:
+          type: [object, 'null']
+          description: Provider result, stored verbatim. Shape depends on the provider.
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+
+    ContactPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          description: Always an array, never null.
+          items: {$ref: '#/components/schemas/Contact'}
+        pagination: {$ref: '#/components/schemas/Pagination'}
+
+    Pagination:
+      type: object
+      required: [limit, has_more]
+      properties:
+        limit:
+          type: integer
+          description: The page size actually applied, after clamping.
+        has_more:
+          type: boolean
+          description: Whether a further page exists.
+        next_cursor:
+          type: string
+          description: |
+            Opaque cursor for the next page; absent when `has_more` is false.
+            Do not parse or construct it — the encoding is internal and may
+            change.
+
+    EnrichmentJob:
+      type: object
+      required: [job_id, contact_id, status, attempts, created_at, deduplicated]
+      properties:
+        job_id: {type: string, format: uuid}
+        contact_id: {type: string, format: uuid}
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
+        attempts: {type: integer}
+        created_at: {type: string, format: date-time}
+        deduplicated:
+          type: boolean
+          description: |
+            True when this request was collapsed onto an already-pending job
+            rather than creating a new one. Lets a client distinguish a
+            recognised retry from a fresh submission.
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable, machine-readable. Branch on this.
+              enum:
+                - INVALID_JSON
+                - VALIDATION_FAILED
+                - MISSING_TENANT
+                - INVALID_TENANT
+                - INVALID_ID
+                - INVALID_QUERY_PARAM
+                - INVALID_CURSOR
+                - CONTACT_NOT_FOUND
+                - CONTACT_ALREADY_EXISTS
+                - PAYLOAD_TOO_LARGE
+                - UNSUPPORTED_MEDIA_TYPE
+                - METHOD_NOT_ALLOWED
+                - ROUTE_NOT_FOUND
+                - INVALID_IDEMPOTENCY_KEY
+                - IDEMPOTENCY_KEY_IN_PROGRESS
+                - IDEMPOTENCY_KEY_REUSED
+                - RATE_LIMITED
+                - REQUEST_TIMEOUT
+                - SERVICE_UNAVAILABLE
+                - INTERNAL_ERROR
+            message:
+              type: string
+              description: Human-readable. May be reworded; do not branch on it.
+            fields:
+              type: array
+              description: Present for validation failures. Every invalid field is reported at once.
+              items:
+                type: object
+                required: [field, message]
+                properties:
+                  field: {type: string}
+                  message: {type: string}
+        request_id:
+          type: string
+          description: Correlates this failure with the server-side log record.
